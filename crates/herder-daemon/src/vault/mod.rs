@@ -366,6 +366,7 @@ mod tests {
             projects: Default::default(),
             mode: crate::config::Mode::Vault,
             vault: None,
+            fabric_bridge: None,
             retention: Default::default(),
             cliproxyapi: None,
             cliproxyapi_endpoint: None,

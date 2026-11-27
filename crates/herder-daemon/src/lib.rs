@@ -7,6 +7,7 @@ pub mod bots;
 mod browse;
 pub mod config;
 pub mod data_dir;
+pub mod fabric_bridge;
 pub mod handoff;
 pub mod hub;
 mod listen;
@@ -316,13 +317,7 @@ pub async fn serve(
         },
         shutdown.clone(),
     ));
-    info!(
-        host_id = %data_dir.host_id(),
-        data_dir = %data_dir.root().display(),
-        listen = ?listen,
-        tls_fingerprint = tls.fingerprint(),
-        "herder daemon started"
-    );
+    let tls_fingerprint = tls.fingerprint().to_owned();
     let logins = login::Logins::new(
         login::programs(&config.binaries, &config.clis),
         config.path.clone(),
@@ -350,8 +345,40 @@ pub async fn serve(
     server.manage_settings(settings)?;
     server.manage_bots(bots)?;
     sessions.serve_control(server.control())?;
+    let bridge = if let Some(bridge_cfg) = &config.fabric_bridge
+        && bridge_cfg.enabled
+    {
+        let socket_path = bridge_cfg
+            .socket_path
+            .clone()
+            .unwrap_or_else(|| data_dir.root().join("fabric-bridge.sock"));
+        let service = fabric_bridge::bind(&socket_path)
+            .and_then(|listener| {
+                fabric_bridge::serve(
+                    listener,
+                    bridge_cfg.clone(),
+                    sessions.clone(),
+                    data_dir.root().to_owned(),
+                    shutdown.clone(),
+                )
+            })
+            .inspect_err(|_| shutdown.cancel())?;
+        Some(tokio::spawn(service))
+    } else {
+        None
+    };
+    info!(
+        host_id = %data_dir.host_id(),
+        data_dir = %data_dir.root().display(),
+        listen = ?listen,
+        tls_fingerprint,
+        "herder daemon started"
+    );
     server.run(listeners, shutdown).await;
     terminals.close_all();
+    if let Some(bridge) = bridge {
+        bridge.await.context("joining the fabric bridge")?;
+    }
     info!("herder daemon stopped");
     Ok(())
 }
@@ -397,6 +424,7 @@ mod tests {
             projects: Default::default(),
             mode: config::Mode::Host,
             vault: None,
+            fabric_bridge: None,
             retention: Default::default(),
             cliproxyapi: None,
             cliproxyapi_endpoint: None,

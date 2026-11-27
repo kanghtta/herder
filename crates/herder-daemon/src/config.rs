@@ -327,6 +327,8 @@ pub struct Config {
     pub mode: Mode,
     /// The vault a host replicates its sessions to, if any.
     pub vault: Option<VaultConfig>,
+    /// Local Fabric delegation, when configured on a host.
+    pub fabric_bridge: Option<FabricBridgeConfig>,
     /// What a vault keeps, and for how long; read in vault mode only.
     pub retention: Retention,
     /// Base URL of the CLIProxyAPI on a vault's machine whose client keys it keeps for its
@@ -430,6 +432,68 @@ struct VaultFile {
     cliproxyapi_endpoint: Option<String>,
 }
 
+/// The `[fabric_bridge]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FabricBridgeConfig {
+    /// Whether this host accepts Fabric delegations.
+    #[serde(default = "fabric_bridge_enabled")]
+    pub enabled: bool,
+    /// Socket location, defaulting to `fabric-bridge.sock` in the daemon's data dir. The
+    /// socket directory must be owned by the daemon's user with mode 0o700.
+    pub socket_path: Option<PathBuf>,
+    /// Trust domain delegations must name.
+    pub trust_domain: String,
+    /// Tenant delegations must name.
+    pub tenant_scope: String,
+    /// Issuer key IDs and their hex-encoded Ed25519 public keys.
+    #[serde(default)]
+    pub trusted_keys: BTreeMap<String, String>,
+    /// Whether delegations can create sessions with full access.
+    #[serde(default)]
+    pub allow_full_access: bool,
+}
+
+fn fabric_bridge_enabled() -> bool {
+    true
+}
+
+impl FabricBridgeConfig {
+    pub(crate) fn verifying_keys(&self) -> Result<BTreeMap<String, [u8; 32]>> {
+        ensure!(
+            !self.trust_domain.trim().is_empty(),
+            "[fabric_bridge].trust_domain must be non-empty"
+        );
+        ensure!(
+            !self.tenant_scope.trim().is_empty(),
+            "[fabric_bridge].tenant_scope must be non-empty"
+        );
+        ensure!(
+            !self.enabled || !self.trusted_keys.is_empty(),
+            "[fabric_bridge].trusted_keys needs at least one key when enabled"
+        );
+        self.trusted_keys
+            .iter()
+            .map(|(id, hex)| {
+                let key = decode_fabric_key(hex)
+                    .context("[fabric_bridge].trusted_keys values must be 32-byte Ed25519 public keys in hex")?;
+                Ok((id.clone(), key))
+            })
+            .collect()
+    }
+}
+
+fn decode_fabric_key(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut key = [0; 32];
+    for (byte, pair) in key.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(key)
+}
+
 /// When the daemon prompts an idle agent on its own: the `[follow_ups]` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -505,6 +569,7 @@ struct ConfigFile {
     project: Vec<ProjectFile>,
     mode: Mode,
     vault: Option<VaultFile>,
+    fabric_bridge: Option<FabricBridgeConfig>,
     mcp_servers: Vec<McpServerFile>,
     bots: Vec<Bot>,
 }
@@ -528,6 +593,7 @@ impl Default for ConfigFile {
             project: Vec::new(),
             mode: Mode::default(),
             vault: None,
+            fabric_bridge: None,
             mcp_servers: Vec::new(),
             bots: Vec::new(),
         }
@@ -795,6 +861,9 @@ fn resolve(
         cliproxyapi,
         cliproxyapi_endpoint,
     } = resolve_vault(file.mode, file.vault)?;
+    if let Some(bridge) = &file.fabric_bridge {
+        bridge.verifying_keys()?;
+    }
     let mcp_servers = resolve_mcp_servers(file.mcp_servers, env)?;
     validate_bots(&file.bots, &accounts)?;
     let (binaries, clis) = resolve_providers(file.providers, env)?;
@@ -813,6 +882,7 @@ fn resolve(
         projects,
         mode: file.mode,
         vault,
+        fabric_bridge: file.fabric_bridge,
         retention,
         cliproxyapi,
         cliproxyapi_endpoint,
@@ -2453,6 +2523,7 @@ mod tests {
         assert_eq!(config.data_dir, Path::new(home).join(".local/share/herder"));
         assert_eq!(config.log, LogConfig::default());
         assert_eq!(config.log.format, LogFormat::Pretty);
+        assert!(config.fabric_bridge.is_none());
     }
 
     #[test]
@@ -2595,6 +2666,7 @@ mod tests {
                 },
                 mode: Mode::Host,
                 vault: None,
+                fabric_bridge: None,
                 retention: Retention::default(),
                 cliproxyapi: None,
                 cliproxyapi_endpoint: None,
@@ -2976,6 +3048,79 @@ mod tests {
         let path = write(home, text);
         Config::load_with_env(Some(&path), env(&[("HOME", home.to_str().unwrap())]))
             .map_err(|err| format!("{err:#}"))
+    }
+
+    fn load_bridge_config(table: &str) -> Result<Config> {
+        let file = toml::from_str(&format!("[fabric_bridge]\n{table}"))?;
+        resolve(PathBuf::from("daemon.toml"), file, &env(&[("HOME", "/h")]))
+    }
+
+    #[test]
+    fn fabric_bridge_accepts_ed25519_verifying_keys() {
+        let key = "Ab".repeat(32);
+        let config = load_bridge_config(&format!(
+            "trust_domain = 'personal'\ntenant_scope = 'dev'\ntrusted_keys = {{ issuer = '{key}' }}"
+        ))
+        .unwrap();
+        let bridge = config.fabric_bridge.unwrap();
+        assert!(bridge.enabled);
+        assert!(!bridge.allow_full_access);
+        assert_eq!(bridge.socket_path, None);
+        assert_eq!(bridge.verifying_keys().unwrap()["issuer"], [0xab; 32]);
+    }
+
+    #[test]
+    fn fabric_bridge_can_configure_socket_path_and_allow_full_access() {
+        let key = "ab".repeat(32);
+        let config = load_bridge_config(&format!(
+            "trust_domain = 'personal'\ntenant_scope = 'dev'\n\
+             trusted_keys = {{ issuer = '{key}' }}\n\
+             socket_path = '/run/user/1000/herder/fabric.sock'\nallow_full_access = true"
+        ))
+        .unwrap();
+        let bridge = config.fabric_bridge.unwrap();
+        assert!(bridge.allow_full_access);
+        assert_eq!(
+            bridge.socket_path,
+            Some(PathBuf::from("/run/user/1000/herder/fabric.sock"))
+        );
+    }
+
+    #[test]
+    fn fabric_bridge_requires_nonblank_isolation_and_trusted_keys() {
+        let key = "ab".repeat(32);
+        for (table, field) in [
+            ("trust_domain = ' '\ntenant_scope = 'dev'", "trust_domain"),
+            (
+                "trust_domain = 'personal'\ntenant_scope = ''",
+                "tenant_scope",
+            ),
+            (
+                "trust_domain = 'personal'\ntenant_scope = 'dev'",
+                "trusted_keys",
+            ),
+        ] {
+            let err = load_bridge_config(table).unwrap_err();
+            assert!(err.to_string().contains(field), "{err}");
+        }
+        for invalid in ["ab".repeat(31), "zz".repeat(32), "+1".repeat(32)] {
+            let err = load_bridge_config(&format!(
+                "trust_domain = 'personal'\ntenant_scope = 'dev'\n\
+                 trusted_keys = {{ good = '{key}', invalid = '{invalid}' }}"
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("32-byte Ed25519"), "{err}");
+        }
+    }
+
+    #[test]
+    fn disabled_fabric_bridge_accepts_no_keys() {
+        let config =
+            load_bridge_config("enabled = false\ntrust_domain = 'personal'\ntenant_scope = 'dev'")
+                .unwrap();
+        let bridge = config.fabric_bridge.unwrap();
+        assert!(!bridge.enabled);
+        assert!(bridge.trusted_keys.is_empty());
     }
 
     #[test]
