@@ -2257,6 +2257,15 @@ impl SessionManager {
         self.inner.journal.heads().await
     }
 
+    /// Session projections with the branch, provider and permission mode the bridge reports.
+    pub(crate) async fn session_states(&self) -> anyhow::Result<Vec<Session>> {
+        self.inner.journal.sessions().await
+    }
+
+    pub(crate) async fn session_state(&self, id: SessionId) -> anyhow::Result<Option<Session>> {
+        self.inner.journal.session(id).await
+    }
+
     /// Resolves each session's project from the clones in `projects`, and sends the session
     /// list again when that changes a session's project.
     pub async fn set_projects(&self, projects: &[Project]) {
@@ -2367,6 +2376,18 @@ impl SessionManager {
                     })
             }
         }
+    }
+
+    /// The starting mode for a repository session that does not specify one.
+    pub(crate) fn default_session_permission_mode(
+        &self,
+        repo: Option<String>,
+        project_id: Option<ProjectId>,
+    ) -> Result<PermissionMode, ErrorInfo> {
+        let (_, project) = self.resolve_repo(repo, project_id)?;
+        Ok(project
+            .and_then(|project| project.default_permission_mode)
+            .unwrap_or(PermissionMode::Ask))
     }
 
     /// The repository a `create_session` names, by path or by project, and its project.
